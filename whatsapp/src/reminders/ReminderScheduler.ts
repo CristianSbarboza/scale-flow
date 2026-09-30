@@ -65,39 +65,61 @@ export class ReminderScheduler {
    * Não passa por `decide()`: este aviso não tem horário para vencer. Ou a
    * escala foi publicada dentro da janela e o servo ainda não recebeu, ou não
    * há o que fazer — daí não existir estado "atrasado" aqui.
+   *
+   * Agrupa por pessoa: quem serve em mais de um setor recebe uma mensagem só
+   * com todas as escalas abertas. O registro continua um por escala, então
+   * cada uma é reservada e fechada separadamente — e uma escala que outra
+   * instância já reservou simplesmente fica fora da mensagem.
    */
   private async processPublished(result: TickResult): Promise<void> {
     const janela = this.options.publishedWindowHours ?? 48;
     const avisos = await this.store.findPublishedNotices(janela);
 
+    const porPessoa = new Map<string, PublishedNotice[]>();
     for (const notice of avisos) {
-      const claimId = await this.store.claimPublished(notice);
-      if (claimId === null) continue;
-      await this.deliverPublished(notice, claimId, result);
+      const grupo = porPessoa.get(notice.userId);
+      if (grupo) grupo.push(notice);
+      else porPessoa.set(notice.userId, [notice]);
+    }
+
+    for (const grupo of porPessoa.values()) {
+      const reservados: { notice: PublishedNotice; claimId: number }[] = [];
+      for (const notice of grupo) {
+        const claimId = await this.store.claimPublished(notice);
+        if (claimId !== null) reservados.push({ notice, claimId });
+      }
+      if (reservados.length === 0) continue;
+      await this.deliverPublished(reservados, result);
       await this.pace();
     }
   }
 
   private async deliverPublished(
-    notice: PublishedNotice,
-    claimId: number,
+    reservados: { notice: PublishedNotice; claimId: number }[],
     result: TickResult,
   ): Promise<void> {
-    const texto = this.message.buildPublished(notice);
+    const notices = reservados.map((r) => r.notice);
+    const [{ servantName, phone }] = notices;
+    const escalas = notices.map((n) => n.scheduleName).join(", ");
+    const texto = this.message.buildPublished(notices);
     try {
       if (this.options.dryRun) {
-        this.log(`dry   published ${notice.servantName} <${notice.phone}>`);
+        this.log(`dry   published ${servantName} <${phone}> — ${escalas}`);
       } else {
-        await this.sender.send(notice.phone, texto);
-        this.log(`sent  published ${notice.servantName} — ${notice.scheduleName}`);
+        await this.sender.send(phone, texto);
+        this.log(`sent  published ${servantName} — ${escalas}`);
       }
-      await this.store.finish(claimId, "sent", this.options.dryRun ? "dry-run" : undefined);
-      result.sent++;
+      for (const { claimId } of reservados) {
+        await this.store.finish(claimId, "sent", this.options.dryRun ? "dry-run" : undefined);
+      }
+      result.sent += reservados.length;
     } catch (erro) {
       const motivo = erro instanceof Error ? erro.message : String(erro);
-      await this.store.finish(claimId, "failed", motivo.slice(0, 500));
-      result.failed++;
-      this.log(`FAIL  published ${notice.servantName} — ${motivo}`);
+      for (const { claimId } of reservados) {
+        await this.store.finish(claimId, "failed", motivo.slice(0, 500));
+      }
+      result.failed += reservados.length;
+      this.log(`FAIL  published ${servantName} — ${motivo}`);
     }
   }
 

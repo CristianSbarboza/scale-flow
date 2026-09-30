@@ -20,6 +20,16 @@ export type NotificationKind = ReminderKind | typeof PUBLISHED_KIND;
 export interface PublishedNotice {
   scheduleId: number;
   scheduleName: string;
+  /** O token de `/escala/[link]`: o aviso leva direto para a escala certa. */
+  shareLink: string;
+  /** Privada exige login para responder; pública, não. Decide o texto. */
+  visibility: "public" | "private";
+  /**
+   * A pessoa, e não o vínculo com o setor. Quem serve em dois setores tem dois
+   * `servantId` e um `userId` só — é por aqui que os avisos se juntam numa
+   * mensagem.
+   */
+  userId: string;
   servantId: number;
   servantName: string;
   phone: string;

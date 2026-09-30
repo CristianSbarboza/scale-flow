@@ -67,28 +67,75 @@ export class ReminderMessage {
    * não tem data — o pedido é justamente que preencham.
    *
    * Por isso não fala em "você está escalado": a maioria de quem recebe ainda
-   * não está. O link abre a aba onde se responde.
+   * não está.
+   *
+   * O link abre **esta** escala, com o nome do servo já escolhido
+   * (`?servantId=`). Antes ia para a aba de próximas escalas do painel, e a
+   * pessoa ainda tinha que entrar, achar a escala e se achar na lista.
+   *
+   * Escala pública não pede login, então explicar como entrar só atrapalharia.
+   * Na privada a página exige sessão e ignora o `servantId` — ali a instrução
+   * de login continua sendo o caminho.
    */
-  buildPublished(notice: PublishedNotice): string {
-    const versiculo = this.verses.pick(`${notice.scheduleId}:${notice.servantId}:published`);
-    const periodo = this.periodo(notice);
+  buildPublished(notices: PublishedNotice[]): string {
+    const [primeiro] = notices;
+    if (!primeiro) throw new Error("aviso de escala publicada sem escala");
 
-    return [
-      `Olá, ${primeiroNome(notice.servantName)}!`,
-      `A escala *${notice.scheduleName}* já está aberta${periodo}.`,
-      ``,
-      `*Ministério:* ${notice.ministryName}`,
-      `*Setor:* ${notice.sectorName}`,
-      ``,
-      `Informe os dias em que você pode servir:`,
-      ...(this.appUrl ? [`${this.appUrl}/servant?aba=next`] : []),
-      ...this.comoEntrar(notice.churchUsername, notice.servantUsername),
+    const versiculo = this.verses.pick(`${primeiro.scheduleId}:${primeiro.servantId}:published`);
+    // Uma privada basta para explicar o login: o mesmo link de uma pública ao
+    // lado não pede, mas a instrução não atrapalha quem não precisar dela.
+    const algumaPrivada = notices.some((n) => n.visibility === "private");
+    const login = algumaPrivada
+      ? this.comoEntrar(primeiro.churchUsername, primeiro.servantUsername)
+      : [];
+
+    const rodape = [
       ``,
       `_"${versiculo.text}"_`,
       `— *${versiculo.reference}*`,
       ``,
       `_Mensagem automática do ScaleFlow._`,
+    ];
+
+    if (notices.length === 1) {
+      return [
+        `Olá, ${primeiroNome(primeiro.servantName)}!`,
+        `A escala *${primeiro.scheduleName}* já está aberta${this.periodo(primeiro)}.`,
+        ``,
+        `*Ministério:* ${primeiro.ministryName}`,
+        `*Setor:* ${primeiro.sectorName}`,
+        ``,
+        `Informe os dias em que você pode servir:`,
+        ...(this.appUrl ? [this.linkDaEscala(primeiro)] : []),
+        ...login,
+        ...rodape,
+      ].join("\n");
+    }
+
+    // Quem serve em mais de um setor recebe uma mensagem só, com um bloco por
+    // escala. Várias mensagens seguidas do mesmo número, quase iguais, são
+    // ruído para quem lê e rajada para a Meta.
+    const blocos = notices.flatMap((n) => [
+      ``,
+      `*${n.scheduleName}*`,
+      `${n.ministryName} · ${n.sectorName}${this.periodo(n)}`,
+      ...(this.appUrl ? [this.linkDaEscala(n)] : []),
+    ]);
+
+    return [
+      `Olá, ${primeiroNome(primeiro.servantName)}!`,
+      `${notices.length} escalas suas já estão abertas:`,
+      ...blocos,
+      ``,
+      `Informe em cada uma os dias em que você pode servir.`,
+      ...login,
+      ...rodape,
     ].join("\n");
+  }
+
+  /** A escala certa, com o nome do servo já escolhido. Ver `buildPublished`. */
+  private linkDaEscala(notice: PublishedNotice): string {
+    return `${this.appUrl}/escala/${notice.shareLink}?servantId=${notice.servantId}`;
   }
 
   /**

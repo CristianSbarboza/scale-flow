@@ -86,7 +86,10 @@ export class ReminderRepository implements ReminderStore {
     const { rows } = await this.pool.query(
       `select sch.id            as schedule_id,
               sch.name          as schedule_name,
+              sch.share_link    as share_link,
+              sch.visibility    as visibility,
               sv.id             as servant_id,
+              u.id::text        as user_id,
               u.name            as servant_name,
               u.phone           as phone,
               m.name            as ministry_name,
@@ -110,14 +113,17 @@ export class ReminderRepository implements ReminderStore {
           and sch.published_at > now() - ($2 || ' hours')::interval
           and u.phone is not null
           and nl.id is null
-        group by sch.id, sch.name, sv.id, u.name, u.phone, m.name, s.name, c.username, u.username`,
+        group by sch.id, sch.name, sch.share_link, sch.visibility, sv.id, u.id, u.name, u.phone, m.name, s.name, c.username, u.username`,
       ["schedule_published", String(sinceHours)],
     );
 
     return rows.map((r) => ({
       scheduleId: Number(r.schedule_id),
       scheduleName: r.schedule_name,
+      shareLink: r.share_link,
+      visibility: r.visibility,
       servantId: Number(r.servant_id),
+      userId: r.user_id,
       servantName: r.servant_name,
       phone: r.phone,
       ministryName: r.ministry_name,

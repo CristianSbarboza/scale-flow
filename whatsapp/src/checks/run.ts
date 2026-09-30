@@ -294,8 +294,10 @@ async function main() {
 
   console.log("\n--- aviso de escala publicada ---");
   {
+    // Cada servo é uma pessoa diferente, salvo quando o teste diz o contrário.
     const aviso = (over: Partial<PublishedNotice> = {}): PublishedNotice => ({
-      scheduleId: 9, scheduleName: "Setembro/2026", servantId: 1,
+      scheduleId: 9, scheduleName: "Setembro/2026", shareLink: "abc123XYZ0",
+      visibility: "public", servantId: 1, userId: `u${over.servantId ?? 1}`,
       servantName: "Maria Aparecida Souza", phone: "5511987654321",
       ministryName: "Multimídia", sectorName: "Transmissão",
       churchUsername: "somos-um", servantUsername: "maria",
@@ -339,18 +341,43 @@ async function main() {
       eq("falha de um não para os outros", { sent: r.sent, failed: r.failed }, { sent: 1, failed: 1 });
       eq("motivo gravado", store.log.get("s9:1:published")?.detail, "número não está no WhatsApp");
     }
+    {
+      // Mesma pessoa em dois setores: uma mensagem, dois registros.
+      const { scheduler, sender, store } = montarPub([
+        aviso({ servantId: 1, userId: "maria", scheduleId: 9, scheduleName: "Transmissão - Outubro", shareLink: "TTT" }),
+        aviso({ servantId: 5, userId: "maria", scheduleId: 10, scheduleName: "Fotografia - Outubro", shareLink: "FFF" }),
+        aviso({ servantId: 2 }),
+      ]);
+      const r = await scheduler.tick();
+      eq("duas escalas da mesma pessoa = uma mensagem", sender.enviados.length, 2);
+      eq("cada escala fica registrada", r.sent, 3);
+      eq("as duas marcadas como enviadas",
+        [store.log.get("s9:1:published")?.status, store.log.get("s10:5:published")?.status], ["sent", "sent"]);
+    }
 
     const { ReminderMessage: RM2 } = await import("../reminders/ReminderMessage.js");
     const rmPub = new RM2(new ServiceClock(TZ), undefined, "https://app.exemplo.com");
-    const t = rmPub.buildPublished(aviso());
+    const t = rmPub.buildPublished([aviso()]);
     eq("não diz 'você está escalado'", t.includes("escalado"), false);
     eq("pede para informar disponibilidade", t.includes("Informe os dias em que você pode servir"), true);
-    eq("o link abre a aba de preencher", t.includes("https://app.exemplo.com/servant?aba=next"), true);
+    eq("o link abre a escala com o servo escolhido", t.includes("https://app.exemplo.com/escala/abc123XYZ0?servantId=1"), true);
+    eq("escala pública não explica login", t.includes("Como entrar"), false);
+    eq("escala privada explica login",
+      rmPub.buildPublished([aviso({ visibility: "private" })]).includes("Como entrar"), true);
+    const junta = rmPub.buildPublished([
+      aviso({ servantId: 1, scheduleName: "Transmissão - Outubro", shareLink: "TTT" }),
+      aviso({ servantId: 5, scheduleName: "Fotografia - Outubro", shareLink: "FFF", sectorName: "Fotografia" }),
+    ]);
+    eq("mensagem junta traz as duas escalas",
+      junta.includes("*Transmissão - Outubro*") && junta.includes("*Fotografia - Outubro*"), true);
+    eq("mensagem junta traz um link por escala, cada um com o próprio servo",
+      junta.includes("/escala/TTT?servantId=1") && junta.includes("/escala/FFF?servantId=5"), true);
+    eq("mensagem junta diz quantas são", junta.includes("2 escalas suas já estão abertas"), true);
     eq("diz o período", t.includes("12 datas entre 06/09 e 27/09"), true);
     eq("escala sem data não inventa período",
-      rmPub.buildPublished(aviso({ dateCount: 0 })).includes("já está aberta."), true);
+      rmPub.buildPublished([aviso({ dateCount: 0 })]).includes("já está aberta."), true);
     eq("uma data só concorda no singular",
-      rmPub.buildPublished(aviso({ dateCount: 1, firstDate: "2026-09-06" })).includes("1 data em 06/09"), true);
+      rmPub.buildPublished([aviso({ dateCount: 1, firstDate: "2026-09-06" })]).includes("1 data em 06/09"), true);
   }
 
   console.log("\n--- rotas de controle ---");
