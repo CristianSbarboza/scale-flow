@@ -50,14 +50,16 @@ export class ControlServer {
 
   private registerRoutes(): void {
     /**
-     * Página que se atualiza sozinha.
+     * Página de pareamento.
      *
      * A primeira versão servia o PNG direto, e não funcionava: o Baileys
      * rotaciona o QR a cada poucos segundos, então quem abria a página quase
      * sempre apontava o celular para um código já vencido — e o erro aparecia
      * como "QR refs attempts ended" no log, sem nenhuma pista na tela.
      *
-     * Aqui a imagem é recarregada sozinha e a página avisa quando conecta.
+     * Hoje o QR não roda mais: vale um por pedido (ver `WhatsAppSession`).
+     * A página acompanha o estado, avisa quando conecta e, quando o código
+     * vence, troca a imagem por um botão que pede outro.
      */
     this.app.get("/qr", (_req, res) => {
       res.type("html").send(PAGINA_QR);
@@ -74,6 +76,18 @@ export class ControlServer {
       // de contraste que nem todo terminal tem, e a leitura falha em silêncio.
       const png = await QRCode.toBuffer(qr, { width: 320, margin: 2 });
       res.type("png").set("Cache-Control", "no-store").send(png);
+    });
+
+    /**
+     * Gera um QR novo depois que o anterior venceu. É o botão do `/qr`.
+     *
+     * Sem token, como o próprio `/qr`: quem alcança a página já pode parear.
+     * E só age com o QR vencido — com a sessão conectada não faz nada, então
+     * não serve para derrubar ninguém.
+     */
+    this.app.post("/qr/new", async (_req, res) => {
+      const gerou = await this.session.requestNewQr();
+      res.status(gerou ? 202 : 409).json({ gerou, session: this.session.status() });
     });
 
     this.app.get("/health", async (_req, res) => {
@@ -209,43 +223,93 @@ const PAGINA_QR = `<!doctype html>
   img { width:320px; height:320px; background:#fff; border-radius:12px; margin:1.5rem 0; display:block; }
   .estado { font-size:.8125rem; color:#f97316; }
   .ok { color:#10b981; font-size:1rem; font-weight:600; }
+  button { width:320px; height:320px; margin:1.5rem 0; border:1px dashed #57534e; border-radius:12px;
+           background:#262422; color:#fff; font:inherit; font-size:1rem; font-weight:600; cursor:pointer; }
+  button:hover { border-color:#f97316; color:#f97316; }
+  button:disabled { cursor:wait; opacity:.6; }
+  [hidden] { display:none !important; }
 </style>
 </head>
 <body>
   <div class="box">
     <h1>Parear WhatsApp</h1>
     <p>No celular: <b>Aparelhos conectados</b> › <b>Conectar um aparelho</b></p>
-    <img id="qr" alt="QR code" />
+    <img id="qr" alt="QR code" hidden />
+    <button id="novo" type="button" hidden>O código venceu.<br>Gerar outro QR code</button>
     <p class="estado" id="estado">carregando…</p>
-    <p>O código muda sozinho. Não precisa recarregar a página.</p>
+    <p id="dica" hidden>O código vale por 90 segundos. Não precisa recarregar a página.</p>
   </div>
 <script>
   const img = document.getElementById('qr');
+  const novo = document.getElementById('novo');
   const estado = document.getElementById('estado');
+  const dica = document.getElementById('dica');
   let parado = false;
+  // O QR não muda mais sozinho: a imagem só é buscada quando um código novo
+  // aparece, e não a cada consulta — recarregar o mesmo PNG só fazia a imagem
+  // piscar enquanto alguém apontava o celular.
+  let mostrando = false;
 
   async function atualizar() {
     if (parado) return;
     try {
       const r = await fetch('/health');
       const s = await r.json();
-      estado.textContent = 'sessão: ' + s.session.state;
-      if (s.session.state === 'connected') {
+      const st = s.session.state;
+      estado.textContent = 'sessão: ' + st;
+
+      if (st === 'connected') {
         parado = true;
         img.remove();
+        novo.remove();
+        dica.remove();
         estado.className = 'ok';
         estado.textContent = '✅ Conectado. Pode fechar esta página.';
         return;
       }
-      // A querystring força o navegador a buscar de novo em vez de reusar o
-      // PNG anterior do cache.
-      img.src = '/qr.png?t=' + Date.now();
+
+      if (st === 'qr_expired') {
+        mostrando = false;
+        img.hidden = true;
+        dica.hidden = true;
+        novo.hidden = false;
+        novo.disabled = false;
+        return;
+      }
+
+      novo.hidden = true;
+      if (s.session.hasQr && !mostrando) {
+        mostrando = true;
+        // A querystring força o navegador a buscar de novo em vez de reusar o
+        // PNG anterior do cache.
+        img.src = '/qr.png?t=' + Date.now();
+        img.hidden = false;
+        dica.hidden = false;
+      } else if (!s.session.hasQr) {
+        mostrando = false;
+        img.hidden = true;
+        dica.hidden = true;
+      }
     } catch {
       estado.textContent = 'serviço fora do ar';
     }
   }
+
+  novo.addEventListener('click', async () => {
+    novo.disabled = true;
+    estado.textContent = 'gerando um código novo…';
+    try {
+      await fetch('/qr/new', { method: 'POST' });
+    } catch {
+      estado.textContent = 'serviço fora do ar';
+    }
+    // O socket novo leva alguns segundos até o Baileys emitir o QR; o
+    // intervalo abaixo mostra assim que ele chegar.
+    setTimeout(atualizar, 1500);
+  });
+
   atualizar();
-  setInterval(atualizar, 5000);
+  setInterval(atualizar, 3000);
 </script>
 </body>
 </html>`;

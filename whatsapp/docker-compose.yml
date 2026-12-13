@@ -1,0 +1,30 @@
+services:
+  whatsapp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: scaleflow-whatsapp
+    restart: always
+    env_file:
+      - .env
+    environment:
+      PORT: 3100
+      SESSION_DIR: /app/data/session
+      TZ: ${TIMEZONE:-America/Sao_Paulo}
+    ports:
+      - "${PORT:-3100}:3100"
+    volumes:
+      # Volume persistente montado na pasta pai (/app/data) para o serviço poder limpar
+      # /app/data/session automaticamente após logout sem erro EBUSY no ponto de montagem.
+      - whatsapp_session:/app/data
+    healthcheck:
+      # Verifica se o servidor HTTP está de pé (GET /qr retorna 200 mesmo antes do pareamento).
+      # Para monitorar se o WhatsApp está conectado, use GET /health externamente (200=conectado, 503=desconectado).
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/qr').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  whatsapp_session:

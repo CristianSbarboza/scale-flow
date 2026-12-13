@@ -15,7 +15,7 @@ import { quietLogger } from "./quietLogger.js";
 type ErroComStatus = { output?: { statusCode?: number } };
 
 export type SessionState =
-  | "starting" | "awaiting_qr" | "connected" | "disconnected" | "logged_out" | "replaced";
+  | "starting" | "awaiting_qr" | "qr_expired" | "connected" | "disconnected" | "logged_out" | "replaced";
 
 /**
  * A conexão com o WhatsApp: pareamento, reconexão e estado.
@@ -57,8 +57,7 @@ export class WhatsAppSession {
         // Sem isto o pino do Baileys despeja um JSON por handshake e enterra
         // as mensagens do próprio serviço.
         logger: quietLogger(),
-        // Mais folga para ler o QR antes de ele rodar. O padrão dá pouco
-        // tempo para quem precisa abrir a página, olhar o celular e apontar.
+        // Quanto o QR vale. Vence uma vez só: ver `qrsEmitidos` abaixo.
         qrTimeout: 90_000,
         // O QR vai para o /qr, não para o terminal: o processo roda num host
         // remoto onde ninguém está olhando stdout na hora de parear.
@@ -70,6 +69,14 @@ export class WhatsAppSession {
       });
       this.socket = socket;
 
+      // O Baileys troca o QR sozinho a cada `qrTimeout`, e depois de algumas
+      // trocas fecha a conexão — que a gente reabria em 5s com outro QR, num
+      // ciclo sem fim. Para quem está na frente da tela isso é um código que
+      // muda enquanto se aponta o celular. Agora vale um QR por pedido: quando
+      // o Baileys anuncia o segundo, o primeiro venceu, e a sessão para e
+      // espera alguém clicar em "gerar outro" (`requestNewQr`).
+      let qrsEmitidos = 0;
+
       socket.ev.on("creds.update", saveCreds);
       socket.ev.on("connection.update", (update) => {
         // Um socket já substituído continua emitindo: sem esta linha, o `close`
@@ -80,6 +87,10 @@ export class WhatsAppSession {
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
+          if (qrsEmitidos++ > 0) {
+            this.expireQr(socket);
+            return;
+          }
           this.lastQr = qr;
           this.setState("awaiting_qr");
         }
@@ -124,6 +135,16 @@ export class WhatsAppSession {
             return;
           }
 
+          // Caiu esperando leitura do QR — inclusive o "QR refs attempts
+          // ended" do Baileys. Reconectar aqui seria gerar outro QR sozinho,
+          // que é justamente o que não queremos. A exceção é o `restartRequired`:
+          // ele chega logo depois de o celular ler o código, e é o próprio
+          // pareamento pedindo para reabrir com a credencial nova.
+          if (this.state === "awaiting_qr" && status !== DisconnectReason.restartRequired) {
+            this.expireQr(socket);
+            return;
+          }
+
           this.setState("disconnected");
           this.log(`conexão caiu (${this.lastDisconnectReason}) — reconectando em 5s`);
           setTimeout(() => void this.start(), 5000);
@@ -132,6 +153,36 @@ export class WhatsAppSession {
     } finally {
       this.connecting = false;
     }
+  }
+
+  /**
+   * O QR venceu sem ser lido: encerra o socket e fica parado até
+   * `requestNewQr`.
+   *
+   * `this.socket = null` vem antes do `end`, para a guarda do
+   * `connection.update` ignorar o `close` que o próprio `end` dispara — senão
+   * ele cairia no ramo de reconexão.
+   */
+  private expireQr(socket: WASocket): void {
+    this.socket = null;
+    this.lastQr = null;
+    this.setState("qr_expired");
+    this.log("QR venceu sem ser lido — gere outro em /qr");
+    void socket.end(undefined);
+  }
+
+  /**
+   * Pedido de QR novo, vindo do botão do `/qr`.
+   *
+   * Só faz algo com o QR vencido. Em qualquer outro estado a sessão já está
+   * conectada ou cuidando de si, e um `start()` a mais abriria um segundo
+   * socket brigando com o primeiro.
+   */
+  async requestNewQr(): Promise<boolean> {
+    if (this.state !== "qr_expired") return false;
+    this.setState("starting");
+    await this.start();
+    return true;
   }
 
   /**

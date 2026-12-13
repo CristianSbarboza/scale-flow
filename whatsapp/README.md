@@ -55,12 +55,13 @@ npm run dev               # sobe o serviço
 ```
 
 Depois abra `http://localhost:3100/qr` e leia o código no WhatsApp
-(**Aparelhos conectados** › **Conectar um aparelho**). A página se atualiza
-sozinha e avisa quando conecta — o Baileys rotaciona o QR a cada poucos
-segundos, então um print da tela não serve.
+(**Aparelhos conectados** › **Conectar um aparelho**). A página acompanha a
+sessão sozinha e avisa quando conecta.
 
-Se ninguém ler a tempo, o log mostra `QR refs attempts ended` e o serviço
-reconecta em 5s com um código novo. Isso é o esperado, não erro. `GET /health` responde 200 só quando a sessão está
+O código vale por 90 segundos e **não é trocado sozinho**. Se ninguém ler a
+tempo, a sessão fica em `qr_expired` e a página troca o QR por um botão
+**Gerar outro QR code** (que chama `POST /qr/new`). O serviço não gera códigos
+novos por conta própria. `GET /health` responde 200 só quando a sessão está
 conectada — 503 serve para um monitor externo distinguir "de pé" de "de pé e
 inútil".
 

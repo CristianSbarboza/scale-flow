@@ -399,8 +399,15 @@ async function checkRotas() {
   const store = { async countByStatus() { return { sent: 3, skipped: 1 }; } } as unknown as ReminderStore;
   let estado = "awaiting_qr";
   let qr: string | null = "2@abcDEF/ghi+jkl,mno=";
+  let pedidosDeQr = 0;
   const session = {
     get qr() { return qr; },
+    async requestNewQr() {
+      if (estado !== "qr_expired") return false;
+      pedidosDeQr++;
+      estado = "awaiting_qr";
+      return true;
+    },
     status: () => ({ state: estado, lastConnectedAt: null, lastDisconnectReason: null, hasQr: qr !== null }),
   } as unknown as WhatsAppSession;
 
@@ -410,15 +417,22 @@ async function checkRotas() {
   const base = `http://localhost:${PORT}`;
 
   const html = await (await fetch(`${base}/qr`)).text();
-  eq("/qr se atualiza sozinha", html.includes("setInterval") && html.includes("/qr.png?t="), true);
+  eq("/qr acompanha o estado sozinha", html.includes("setInterval") && html.includes("/qr.png?t="), true);
+  eq("/qr tem o botão de gerar outro", html.includes("Gerar outro QR code") && html.includes("/qr/new"), true);
   eq("/qr diz onde parear no celular", html.includes("Aparelhos conectados"), true);
 
   const png = await fetch(`${base}/qr.png`);
   eq("/qr.png é imagem sem cache", `${png.headers.get("content-type")}|${png.headers.get("cache-control")}`, "image/png|no-store");
   eq("/qr.png tem bytes de verdade", (await png.arrayBuffer()).byteLength > 100, true);
 
+  eq("/qr/new com QR válido não faz nada", (await fetch(`${base}/qr/new`, { method: "POST" })).status, 409);
+  estado = "qr_expired";
+  const pedido = await fetch(`${base}/qr/new`, { method: "POST" });
+  eq("/qr/new com QR vencido gera outro", { status: pedido.status, pedidos: pedidosDeQr }, { status: 202, pedidos: 1 });
+
   qr = null;
   estado = "connected";
+  eq("/qr/new conectado não faz nada", (await fetch(`${base}/qr/new`, { method: "POST" })).status, 409);
   eq("/qr.png sem QR devolve 409", (await fetch(`${base}/qr.png`)).status, 409);
   eq("/health é 200 conectado", (await fetch(`${base}/health`)).status, 200);
   const saude = await (await fetch(`${base}/health`)).json() as { notificationLog: unknown };
