@@ -48,6 +48,7 @@ function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const registered = searchParams.get("registered");
+  const authError = searchParams.get("error");
   // Só caminho interno: um callbackUrl absoluto viraria open redirect.
   const rawCallbackUrl = searchParams.get("callbackUrl");
   const callbackUrl = rawCallbackUrl?.startsWith("/") && !rawCallbackUrl.startsWith("//")
@@ -71,14 +72,21 @@ function LoginForm() {
     setRevealed((prev) => (prev.has(name) ? prev : new Set(prev).add(name)));
 
   /**
-   * O `@` decide o caminho, e é por isso que não há mais abas.
-   *
-   * Quem tem e-mail entra por e-mail — inclusive servo, que pode ter e-mail
-   * cadastrado. Quem tem só usuário precisa dizer de qual igreja é, porque
-   * `maria` só é única dentro de uma igreja.
+   * O formato do identificador decide o caminho:
+   * - E-mail (contém `@`) ou Telefone (só dígitos, ex.: `987654321` sem 55 e sem DDD)
+   *   vão direto para a senha.
+   * - Nome de usuário pede a igreja (`maria` só é única dentro de uma igreja).
    */
-  const isEmail = identifier.includes("@");
-  const showChurch = revealed.has("church") && !isEmail;
+  const trimmedIdentifier = identifier.trim();
+  const isEmail = trimmedIdentifier.includes("@");
+  const phoneDigits = trimmedIdentifier.replace(/\D/g, "");
+  const isPhone =
+    !isEmail &&
+    /^[\d\s()-+]+$/.test(trimmedIdentifier) &&
+    phoneDigits.length >= 8 &&
+    phoneDigits.length <= 15;
+  const isDirectLogin = isEmail || isPhone;
+  const showChurch = revealed.has("church") && !isDirectLogin;
   const showPassword = revealed.has("password");
 
   /** Campo que acabou de ser revelado por um avanço, para receber o foco. */
@@ -98,8 +106,8 @@ function LoginForm() {
    * login de admin. No avanço explícito já se sabe qual dos dois caminhos é.
    */
   const commitIdentifier = () => {
-    if (!identifier.trim()) return;
-    const next = isEmail ? "password" : "church";
+    if (!trimmedIdentifier) return;
+    const next = isDirectLogin ? "password" : "church";
     setFocusTarget(next);
     reveal(next);
   };
@@ -107,12 +115,13 @@ function LoginForm() {
   // O botão some assim que cumpre a função. Deixá-lo depois do avanço seria um
   // controle que não faz mais nada, competindo com o "Entrar" logo abaixo.
   const showNext =
-    identifier.trim() !== "" && !revealed.has(isEmail ? "password" : "church");
+    trimmedIdentifier !== "" &&
+    !revealed.has(isDirectLogin ? "password" : "church");
 
   const canSubmit =
-    identifier.trim() !== "" &&
+    trimmedIdentifier !== "" &&
     password.trim() !== "" &&
-    (isEmail || church.trim() !== "");
+    (isDirectLogin || church.trim() !== "");
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -124,8 +133,9 @@ function LoginForm() {
       church: isEmail ? "" : church.trim().toLowerCase(),
       // Minúsculo nos dois: o teclado do celular capitaliza a primeira letra
       // sozinho, e "Joao.silva" não casaria com o que está gravado.
-      username: isEmail ? "" : identifier.trim().toLowerCase(),
-      email: isEmail ? identifier.trim().toLowerCase() : "",
+      username: isDirectLogin ? "" : trimmedIdentifier.toLowerCase(),
+      email: isEmail ? trimmedIdentifier.toLowerCase() : "",
+      phone: isPhone ? phoneDigits : "",
       password,
       redirect: false,
     });
@@ -134,9 +144,13 @@ function LoginForm() {
       // Uma mensagem por caminho, cobrindo todos os campos dele (RNF07).
       // Distinguir "igreja não existe" de "senha errada" transformaria esta
       // tela num jeito de descobrir quais igrejas existem e quem serve nelas.
-      setError(isEmail
-        ? "E-mail ou senha inválidos."
-        : "Igreja, usuário ou senha inválidos.");
+      setError(
+        isEmail
+          ? "E-mail ou senha inválidos."
+          : isPhone
+            ? "Telefone ou senha inválidos."
+            : "Igreja, usuário ou senha inválidos.",
+      );
       setLoading(false);
       return;
     }
@@ -173,11 +187,54 @@ function LoginForm() {
           </Alert>
         )}
 
+        {authError === "GoogleNotLinked" && (
+          <Alert tone="destructive" className="mb-6 text-center">
+            Esta conta Google ainda não está vinculada. Entre primeiro com seu
+            usuário e senha e conecte o Google em Configurações.
+          </Alert>
+        )}
+
+        <Button
+          type="button"
+          variant="outline"
+          className="mb-6 w-full"
+          onClick={() =>
+            signIn("google", { callbackUrl: callbackUrl ?? "/entrar" })
+          }
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="#EA4335"
+              d="M12 5c1.6 0 3 .6 4.1 1.7l3.1-3.1C17.3 1.8 14.8 1 12 1 7.4 1 3.5 3.6 1.6 7.4l3.7 2.8C6.2 7.2 8.9 5 12 5z"
+            />
+            <path
+              fill="#4285F4"
+              d="M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.5h6.5c-.3 1.5-1.1 2.8-2.4 3.6l3.7 2.9c2.2-2 3.7-5 3.7-8.7z"
+            />
+            <path
+              fill="#FBBC05"
+              d="M5.3 14.8c-.2-.8-.4-1.8-.4-2.8s.2-2 .4-2.8L1.6 6.4C.6 8.4 0 10.6 0 12s.6 3.6 1.6 5.6l3.7-2.8z"
+            />
+            <path
+              fill="#34A853"
+              d="M12 23c3.2 0 6-1.1 8-3l-3.7-2.9c-1.1.7-2.5 1.2-4.3 1.2-3.1 0-5.8-2.1-6.7-5l-3.7 2.8C3.5 19.9 7.4 23 12 23z"
+            />
+          </svg>
+          Entrar com Google
+        </Button>
+
+        <div className="mb-6 flex items-center gap-3 text-xs text-muted-foreground">
+          <div className="h-px flex-1 bg-border" />
+          <span>ou com usuário, telefone ou e-mail</span>
+          <div className="h-px flex-1 bg-border" />
+        </div>
+
         <form onSubmit={handleSubmit}>
           <Field
-            label="Usuário ou e-mail"
+            label="Usuário, telefone ou e-mail"
             type="text"
-            placeholder="seu.usuario ou seu@email.com"
+            placeholder="seu.usuario, 987654321 ou seu@email.com"
+            hint="Se usar o telefone, digite apenas o número (ex.: 987654321, sem 55 e sem DDD)."
             value={identifier}
             onChange={(e) => setIdentifier(e.target.value)}
             onKeyDown={(e) => {

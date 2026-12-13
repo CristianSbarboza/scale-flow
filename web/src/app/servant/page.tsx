@@ -5,6 +5,8 @@ import { db } from "@/db";
 import { servants, users } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { getServantOverview } from "@/lib/actions/availability";
+import { getServantNotificationState } from "@/lib/actions/notifications";
+import { getQuizDashboard } from "@/lib/actions/quiz";
 import { mapCoordinatorSectors } from "@/lib/scope";
 import ServantShell from "@/components/ServantShell";
 import { type ServantTab } from "@/components/ServantHome";
@@ -13,7 +15,15 @@ import { type ServantTab } from "@/components/ServantHome";
  * Abas que um link externo pode abrir. "coordinator" fica de fora: nem todo
  * servo a tem, e um link para ela cairia numa aba inexistente.
  */
-const ABAS_POR_URL: readonly ServantTab[] = ["calendar", "next", "month", "all"];
+const ABAS_POR_URL: readonly ServantTab[] = [
+  "calendar",
+  "next",
+  "month",
+  "all",
+  "minigame",
+  "assistant",
+  "notifications",
+];
 
 export default async function ServantDashboard({
   searchParams,
@@ -46,8 +56,12 @@ export default async function ServantDashboard({
 
   const sectorNames = memberships.map((m) => m.sector.name).join(", ");
 
-  const schedules = await getServantOverview();
-  const currentUser = await db.query.users.findFirst({ where: eq(users.id, session.user.id) });
+  const [schedules, notificationState, currentUser, quizData] = await Promise.all([
+    getServantOverview(),
+    getServantNotificationState(),
+    db.query.users.findFirst({ where: eq(users.id, session.user.id) }),
+    getQuizDashboard(),
+  ]);
   const ownColor = currentUser?.color ?? null;
   const ownIcon = currentUser?.avatarIcon ?? null;
 
@@ -62,6 +76,10 @@ export default async function ServantDashboard({
       schedules={schedules}
       coordinatorSectors={coordinatorSectors}
       initialTab={initialTab}
+      initialNotifications={notificationState.notifications}
+      initialNotificationsEnabled={notificationState.notificationsEnabled}
+      vapidPublicKey={notificationState.vapidPublicKey}
+      initialQuizData={quizData}
     />
   );
 }

@@ -1,12 +1,17 @@
 "use server";
 
 import { db } from "@/db";
-import { servants, schedules, scheduleDates, scheduleAvailability, scheduleAssignments } from "@/db/schema";
+import { users, ministries, sectors, servants, schedules, scheduleDates, scheduleAvailability, scheduleAssignments } from "@/db/schema";
 import { revalidatePath } from "next/cache";
 import { eq, and, inArray } from "drizzle-orm";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { publicUser, requireScheduleSectorAccess, getSectorIdForDateId, getSectorIdForAssignmentId } from "@/lib/scope";
+import { sendWebPushToUsers } from "@/lib/push-server";
+import {
+  syncServantScheduleToGoogleCalendar,
+  syncUserScheduleToGoogleCalendar,
+} from "@/lib/google-calendar";
 import type { ServantOverviewSchedule } from "@/types/domain";
 
 // Returns every schedule for the logged-in servant's sector, with each date
@@ -16,13 +21,25 @@ export async function getServantOverview(): Promise<ServantOverviewSchedule[]> {
   const session = await getServerSession(authOptions);
   if (!session) throw new Error("Não autorizado");
 
+  const [me] = await db
+    .select({ isActive: users.isActive })
+    .from(users)
+    .where(eq(users.id, session.user.id));
+  if (!me?.isActive) return [];
+
   const memberships = await db.query.servants.findMany({
-    where: eq(servants.userId, session.user.id),
+    where: and(eq(servants.userId, session.user.id), eq(servants.isActive, true)),
+    with: {
+      sector: { with: { ministry: true } },
+    },
   });
-  if (memberships.length === 0) return [];
+  const activeMemberships = memberships.filter(
+    (m) => m.sector.isActive && m.sector.ministry.isActive,
+  );
+  if (activeMemberships.length === 0) return [];
 
   const results: ServantOverviewSchedule[] = [];
-  for (const servant of memberships) {
+  for (const servant of activeMemberships) {
     // Rascunho não aparece: é escala ainda sendo montada, e o servo que
     // preenchesse disponibilidade nela responderia a algo que pode mudar.
     const sectorSchedules = await db.query.schedules.findMany({
@@ -75,10 +92,27 @@ export async function assignServant(dateId: number, servantId: number) {
   // O acesso acima cobre a data; `servantId` chegava sem nenhuma checagem.
   // Exigir que o servo sirva no setor da escala é a mesma regra que
   // `saveAvailability` já aplica — e, de quebra, garante a mesma igreja.
-  const [servant] = await db.select().from(servants).where(
-    and(eq(servants.id, servantId), eq(servants.sectorId, sectorId))
-  );
+  const [servant] = await db
+    .select({
+      id: servants.id,
+      userId: servants.userId,
+      servantIsActive: servants.isActive,
+      userIsActive: users.isActive,
+      sectorIsActive: sectors.isActive,
+      ministryIsActive: ministries.isActive,
+    })
+    .from(servants)
+    .innerJoin(users, eq(servants.userId, users.id))
+    .innerJoin(sectors, eq(servants.sectorId, sectors.id))
+    .innerJoin(ministries, eq(sectors.ministryId, ministries.id))
+    .where(and(eq(servants.id, servantId), eq(servants.sectorId, sectorId)));
   if (!servant) throw new Error("Este servo não pertence ao setor desta escala");
+  if (!servant.sectorIsActive || !servant.ministryIsActive) {
+    throw new Error("O setor ou ministério desta escala está desativado");
+  }
+  if (!servant.servantIsActive || !servant.userIsActive) {
+    throw new Error("Não é possível escalar um servo desativado");
+  }
 
   // Escalar duas vezes a mesma pessoa no mesmo dia não é erro do líder, é
   // clique repetido — e não há unique em (date_id, servant_id) para barrar.
@@ -93,16 +127,45 @@ export async function assignServant(dateId: number, servantId: number) {
     dateId,
     servantId,
   });
+
+  const assignedDate = await db.query.scheduleDates.findFirst({
+    where: eq(scheduleDates.id, dateId),
+    with: {
+      schedule: { with: { ministry: true, sector: true } },
+    },
+  });
+
+  if (assignedDate) {
+    const cleanDate = assignedDate.date.slice(0, 10);
+    const diaMes = `${cleanDate.slice(8, 10)}/${cleanDate.slice(5, 7)}`;
+    const hora = assignedDate.startTime.slice(0, 5);
+    void sendWebPushToUsers([servant.userId], {
+      title: `Você foi escalado(a) · ${diaMes} às ${hora}`,
+      body: `${assignedDate.schedule.ministry.name} · ${assignedDate.schedule.sector.name} (${assignedDate.schedule.name})${assignedDate.title ? ` — ${assignedDate.title}` : ""}`,
+      url: "/servant?aba=notifications",
+      tag: `assigned-${dateId}-${servantId}`,
+    });
+  }
+
   revalidatePath("/admin/schedules");
   revalidatePath("/servant");
+  void syncUserScheduleToGoogleCalendar(servant.userId);
 }
 
 export async function removeAssignment(assignmentId: number) {
   await requireScheduleSectorAccess(await getSectorIdForAssignmentId(assignmentId));
 
+  const [existing] = await db
+    .select({ servantId: scheduleAssignments.servantId })
+    .from(scheduleAssignments)
+    .where(eq(scheduleAssignments.id, assignmentId));
+
   await db.delete(scheduleAssignments).where(eq(scheduleAssignments.id, assignmentId));
   revalidatePath("/admin/schedules");
   revalidatePath("/servant");
+  if (existing) {
+    void syncServantScheduleToGoogleCalendar(existing.servantId);
+  }
 }
 
 /**
@@ -126,16 +189,42 @@ export async function removeAssignment(assignmentId: number) {
 export async function saveAvailability(servantId: number, scheduleId: number, dateIds: number[]) {
   const uniqueDateIds = [...new Set(dateIds)];
 
-  const [servant] = await db.select().from(servants).where(eq(servants.id, servantId));
+  const [servant] = await db
+    .select({
+      id: servants.id,
+      userId: servants.userId,
+      sectorId: servants.sectorId,
+      servantIsActive: servants.isActive,
+      userIsActive: users.isActive,
+    })
+    .from(servants)
+    .innerJoin(users, eq(servants.userId, users.id))
+    .where(eq(servants.id, servantId));
   if (!servant) throw new Error("Servo não encontrado");
+  if (!servant.servantIsActive || !servant.userIsActive) {
+    throw new Error("Seu cadastro está desativado e não pode preencher a escala");
+  }
 
-  const [schedule] = await db.select({
-    id: schedules.id,
-    sectorId: schedules.sectorId,
-    visibility: schedules.visibility,
-    status: schedules.status,
-  }).from(schedules).where(eq(schedules.id, scheduleId));
+  const [schedule] = await db
+    .select({
+      id: schedules.id,
+      sectorId: schedules.sectorId,
+      visibility: schedules.visibility,
+      status: schedules.status,
+      sectorIsActive: sectors.isActive,
+      ministryIsActive: ministries.isActive,
+    })
+    .from(schedules)
+    .innerJoin(sectors, eq(schedules.sectorId, sectors.id))
+    .innerJoin(ministries, eq(schedules.ministryId, ministries.id))
+    .where(eq(schedules.id, scheduleId));
   if (!schedule) throw new Error("Escala não encontrada");
+  if (!schedule.ministryIsActive) {
+    throw new Error("O ministério desta escala está desativado no momento");
+  }
+  if (!schedule.sectorIsActive) {
+    throw new Error("O setor desta escala está desativado no momento");
+  }
 
   if (schedule.sectorId !== servant.sectorId) {
     throw new Error("Este servo não pertence ao setor desta escala");

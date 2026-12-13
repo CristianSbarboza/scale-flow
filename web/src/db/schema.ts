@@ -17,6 +17,12 @@ export const churches = pgTable("churches", {
   // a igreja é o namespace. Único globalmente, e estável: não muda quando
   // o nome de exibição muda.
   username: text("username").notNull().unique(),
+  // Configuração de IA da igreja (spec 07). `aiApiKey` nunca sai em `getMyChurch()`.
+  aiProvider: text("ai_provider", { enum: ["gemini", "claude", "openai", "grok", "groq", "openrouter"] }).default("gemini").notNull(),
+  aiModel: text("ai_model"),
+  aiApiKey: text("ai_api_key"),
+  aiDefaultName: text("ai_default_name").default("Cale").notNull(),
+  aiDefaultStyle: text("ai_default_style", { enum: ["warm", "balanced", "direct"] }).default("warm").notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -38,6 +44,22 @@ export const users = pgTable("users", {
   // Chave de src/lib/avatarIcons.tsx. Servo ainda não sobe foto de perfil —
   // enquanto isso não existe, é a alternativa à inicial do nome no círculo.
   avatarIcon: text("avatar_icon"),
+  // Personalização da assistente de IA para este usuário (spec 07). Nulo herda o padrão da igreja.
+  aiName: text("ai_name"),
+  aiStyle: text("ai_style", { enum: ["warm", "balanced", "direct"] }),
+  // Quando `false` (spec 08), o servo fica inativo sem perder histórico: não
+  // recebe WhatsApp, não preenche disponibilidade e não aparece para escalar.
+  isActive: boolean("is_active").default(true).notNull(),
+  // Se o usuário já aceitou receber notificações de escala (inicia false para
+  // que o convite apareça ao entrar no app e o clique registre o Web Push).
+  notificationsEnabled: boolean("notifications_enabled").default(false).notNull(),
+  // Vínculo com conta Google (OAuth 2.0) para login e sincronização com Google Agenda.
+  googleId: text("google_id").unique(),
+  googleEmail: text("google_email"),
+  googleAccessToken: text("google_access_token"),
+  googleRefreshToken: text("google_refresh_token"),
+  googleTokenExpiresAt: timestamp("google_token_expires_at"),
+  googleCalendarSync: boolean("google_calendar_sync").default(true).notNull(),
   churchId: integer("church_id").references(() => churches.id).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (t) => [
@@ -51,6 +73,7 @@ export const ministries = pgTable("ministries", {
   id: serial("id").primaryKey(),
   name: text("name").notNull(),
   description: text("description"),
+  isActive: boolean("is_active").default(true).notNull(),
   churchId: integer("church_id").references(() => churches.id).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
@@ -76,6 +99,7 @@ export const ministryLeaders = pgTable("ministry_leaders", {
 export const sectors = pgTable("sectors", {
   id: serial("id").primaryKey(),
   name: text("name").notNull(),
+  isActive: boolean("is_active").default(true).notNull(),
   ministryId: integer("ministry_id").references(() => ministries.id, { onDelete: "cascade" }).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
@@ -85,6 +109,7 @@ export const servants = pgTable("servants", {
   userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
   sectorId: integer("sector_id").references(() => sectors.id, { onDelete: "cascade" }).notNull(),
   isCoordinator: boolean("is_coordinator").default(false).notNull(),
+  isActive: boolean("is_active").default(true).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -258,3 +283,118 @@ export const scheduleDatesRelations = relations(scheduleDates, ({ one, many }) =
   availabilities: many(scheduleAvailability),
   assignments: many(scheduleAssignments),
 }));
+
+/**
+ * Marca quais notificações do aplicativo o servo já abriu/visualizou.
+ */
+export const servantNotificationReads = pgTable("servant_notification_reads", {
+  id: serial("id").primaryKey(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
+  notificationKey: text("notification_key").notNull(),
+  readAt: timestamp("read_at").defaultNow().notNull(),
+}, (t) => [
+  uniqueIndex("servant_notification_reads_unique").on(t.userId, t.notificationKey),
+]);
+
+/**
+ * Par de chaves VAPID gerado automaticamente e persistido no banco caso não
+ * esteja definido via variável de ambiente. Garante que o Web Push funcione
+ * imediatamente em produção sem exigir configuração manual na Vercel.
+ */
+export const pushVapidKeys = pgTable("push_vapid_keys", {
+  id: integer("id").default(1).primaryKey(),
+  publicKey: text("public_key").notNull(),
+  privateKey: text("private_key").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+/**
+ * Inscrições de Web Push (Service Worker) de cada dispositivo do servo para
+ * receber notificações mesmo com o navegador fechado ou a tela bloqueada.
+ */
+export const pushSubscriptions = pgTable("push_subscriptions", {
+  id: serial("id").primaryKey(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
+  endpoint: text("endpoint").notNull(),
+  p256dh: text("p256dh").notNull(),
+  auth: text("auth").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (t) => [
+  uniqueIndex("push_subscriptions_endpoint_unique").on(t.endpoint),
+]);
+
+/**
+ * Mapeia cada escalação (`schedule_assignments`) ao evento correspondente criado
+ * no Google Agenda do usuário. `assignment_id` usa `onDelete: "set null"` para
+ * que, quando uma escalação for removida, o sincronizador saiba apagar o evento
+ * também lá no Google Agenda antes de limpar esta linha.
+ */
+export const googleCalendarEvents = pgTable("google_calendar_events", {
+  id: serial("id").primaryKey(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
+  assignmentId: integer("assignment_id").references(() => scheduleAssignments.id, { onDelete: "set null" }),
+  googleEventId: text("google_event_id").notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (t) => [
+  uniqueIndex("google_calendar_events_user_assignment_unique")
+    .on(t.userId, t.assignmentId)
+    .where(sql`${t.assignmentId} is not null`),
+]);
+
+/**
+ * Perguntas do mini game diário (1 por dia do mês, 5 opções cada).
+ */
+export const quizQuestions = pgTable("quiz_questions", {
+  id: serial("id").primaryKey(),
+  dayOfMonth: integer("day_of_month").unique(),
+  question: text("question").notNull(),
+  optionA: text("option_a").notNull(),
+  optionB: text("option_b").notNull(),
+  optionC: text("option_c").notNull(),
+  optionD: text("option_d").notNull(),
+  optionE: text("option_e").notNull(),
+  correctOption: integer("correct_option").notNull(),
+  explanation: text("explanation").notNull(),
+  points: integer("points").default(100).notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+/**
+ * Pontuação e ranking mensal de cada servo (começa dia 1 e termina no último
+ * dia do mês; se o servo não entrar todo dia, perde os pontos acumulados).
+ */
+export const quizRankings = pgTable("quiz_rankings", {
+  id: serial("id").primaryKey(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
+  churchId: integer("church_id").references(() => churches.id, { onDelete: "cascade" }).notNull(),
+  monthKey: text("month_key").notNull(),
+  points: integer("points").default(0).notNull(),
+  streakDays: integer("streak_days").default(0).notNull(),
+  correctCount: integer("correct_count").default(0).notNull(),
+  answeredCount: integer("answered_count").default(0).notNull(),
+  lastActiveDate: date("last_active_date"),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (t) => [
+  uniqueIndex("quiz_rankings_user_month_unique").on(t.userId, t.monthKey),
+]);
+
+/**
+ * Resposta diária do servo à pergunta do dia (máximo 1 por dia).
+ */
+export const quizDailyAnswers = pgTable("quiz_daily_answers", {
+  id: serial("id").primaryKey(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
+  questionId: integer("question_id").references(() => quizQuestions.id, { onDelete: "cascade" }).notNull(),
+  answerDate: date("answer_date").notNull(),
+  monthKey: text("month_key").notNull(),
+  selectedOption: integer("selected_option").notNull(),
+  isCorrect: boolean("is_correct").notNull(),
+  pointsEarned: integer("points_earned").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (t) => [
+  uniqueIndex("quiz_daily_answers_user_date_unique").on(t.userId, t.answerDate),
+]);
+
+
+
+
